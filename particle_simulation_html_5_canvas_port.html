@@ -1,0 +1,436 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Particle Simulation (Canvas Port)</title>
+  <style>
+    html, body {
+      margin: 0;
+      padding: 0;
+      background: #000;
+      color: #fff;
+      font-family: ui-sans-serif, system-ui, -apple-system, Segoe UI, Roboto, Helvetica, Arial, "Apple Color Emoji", "Segoe UI Emoji";
+    }
+    #hud {
+      position: absolute;
+      left: 10px;
+      top: 10px;
+      line-height: 1.4;
+      font-size: 16px;
+      pointer-events: none;
+      text-shadow: 0 1px 2px rgba(0,0,0,0.6);
+    }
+    #canvas {
+      display: block;
+      margin: 0 auto;
+      background: #000;
+    }
+  </style>
+</head>
+<body>
+  <canvas id="canvas" width="1200" height="800"></canvas>
+  <div id="hud"></div>
+
+  <script>
+    // ===== Constants (mirroring your Python code) =====
+    const SCREEN_WIDTH = 1200;
+    const SCREEN_HEIGHT = 800;
+    const BOUNDS_WIDTH = 1000;
+    const BOUNDS_HEIGHT = 600;
+    const FPS = 60; // for target pacing (we still use rAF)
+    const PARTICLE_RADIUS = 8; // px
+    const MIN_SPEED = 128; // px/s
+    const MAX_SPEED = 128; // px/s
+    const TAIL_LENGTH = 12;
+    const MASS = 1; // kg (matches your latest code)
+    const PIXEL_TO_METER = 0.001; // 1 px = 0.001 m (1000 px = 1 m)
+
+    // Colors
+    const COLORS = [
+      [255, 100, 100], // RED
+      [100, 150, 255], // BLUE
+      [100, 255, 100], // GREEN
+      [255, 255, 100], // YELLOW
+      [255, 100, 255], // PURPLE
+      [100, 255, 255], // CYAN
+      [255, 165, 0],   // ORANGE
+      [255, 192, 203], // PINK
+      [200, 255, 100], // LIME
+      [255, 50, 150],  // MAGENTA
+      [64, 224, 208],  // TURQUOISE
+      [255, 215, 0],   // GOLD
+      [255, 127, 80],  // CORAL
+      [138, 43, 226],  // VIOLET
+      [255, 255, 255], // WHITE
+    ];
+
+    // ===== Utility =====
+    function rgb(r, g, b, a = 1) { return `rgba(${r},${g},${b},${a})`; }
+
+    // ===== Camera =====
+    class Camera {
+      constructor() {
+        this.target = null; // Particle or null
+        this.offsetX = 0;
+        this.offsetY = 0;
+      }
+      setTarget(particle, worldToScreenFn) {
+        if (particle && this.target !== particle) {
+          const screen = worldToScreenFn(particle.x, particle.y);
+          this.offsetX = screen.x - (SCREEN_WIDTH / 2);
+          this.offsetY = screen.y - (SCREEN_HEIGHT / 2);
+        } else if (!particle) {
+          this.offsetX = 0;
+          this.offsetY = 0;
+        }
+        this.target = particle;
+      }
+      worldToScreen(x, y) {
+        if (!this.target) {
+          const offsetX = (SCREEN_WIDTH - BOUNDS_WIDTH) / 2;
+          const offsetY = (SCREEN_HEIGHT - BOUNDS_HEIGHT) / 2;
+          return { x: x + offsetX, y: y + offsetY };
+        } else {
+          const centerX = SCREEN_WIDTH / 2 + this.offsetX;
+          const centerY = SCREEN_HEIGHT / 2 + this.offsetY;
+          const relX = x - this.target.x;
+          const relY = y - this.target.y;
+          return { x: centerX + relX, y: centerY + relY };
+        }
+      }
+      getBoundsScreenCoords() {
+        const corners = [ [0,0], [BOUNDS_WIDTH,0], [BOUNDS_WIDTH,BOUNDS_HEIGHT], [0,BOUNDS_HEIGHT] ];
+        return corners.map(([x,y]) => this.worldToScreen(x,y));
+      }
+    }
+
+    // ===== Particle =====
+    class Particle {
+      constructor(x, y, vx, vy, color) {
+        this.x = x; this.y = y; // world coords (px)
+        this.vx = vx; this.vy = vy; // px/s
+        this.color = color; // [r,g,b]
+        this.selected = false;
+        this.tail = []; // array of {x,y}
+      }
+      update(dt) {
+        // Tail bookkeeping
+        this.tail.push({ x: this.x, y: this.y });
+        if (this.tail.length > TAIL_LENGTH) this.tail.shift();
+
+        // Integrate
+        this.x += this.vx * dt;
+        this.y += this.vy * dt;
+
+        // Wall bounce (physics still active regardless of visibility)
+        if (this.x <= PARTICLE_RADIUS) {
+          this.vx = Math.abs(this.vx);
+          this.x = PARTICLE_RADIUS;
+        } else if (this.x >= BOUNDS_WIDTH - PARTICLE_RADIUS) {
+          this.vx = -Math.abs(this.vx);
+          this.x = BOUNDS_WIDTH - PARTICLE_RADIUS;
+        }
+        if (this.y <= PARTICLE_RADIUS) {
+          this.vy = Math.abs(this.vy);
+          this.y = PARTICLE_RADIUS;
+        } else if (this.y >= BOUNDS_HEIGHT - PARTICLE_RADIUS) {
+          this.vy = -Math.abs(this.vy);
+          this.y = BOUNDS_HEIGHT - PARTICLE_RADIUS;
+        }
+      }
+      draw(ctx, camera) {
+        const screen = camera.worldToScreen(this.x, this.y);
+        if (screen.x < -50 || screen.x > SCREEN_WIDTH + 50 || screen.y < -50 || screen.y > SCREEN_HEIGHT + 50) {
+          return;
+        }
+        // Tail
+        if (this.tail.length > 1) {
+          for (let i = 0; i < this.tail.length; i++) {
+            const t = this.tail[i];
+            const ts = camera.worldToScreen(t.x, t.y);
+            const alpha = (i / this.tail.length) * 0.6;
+            ctx.fillStyle = rgb(this.color[0], this.color[1], this.color[2], alpha);
+            ctx.beginPath();
+            ctx.arc(ts.x, ts.y, 3, 0, Math.PI * 2);
+            ctx.fill();
+          }
+        }
+        // Selection ring
+        if (this.selected) {
+          ctx.strokeStyle = rgb(255,255,255,1);
+          ctx.lineWidth = 2;
+          ctx.beginPath();
+          ctx.arc(screen.x, screen.y, PARTICLE_RADIUS + 4, 0, Math.PI * 2);
+          ctx.stroke();
+        }
+        // Particle
+        ctx.fillStyle = rgb(this.color[0], this.color[1], this.color[2], 1);
+        ctx.beginPath();
+        ctx.arc(screen.x, screen.y, PARTICLE_RADIUS, 0, Math.PI * 2);
+        ctx.fill();
+      }
+      isClicked(mouseX, mouseY, camera) {
+        const s = camera.worldToScreen(this.x, this.y);
+        const dx = mouseX - s.x;
+        const dy = mouseY - s.y;
+        return (dx*dx + dy*dy) <= (PARTICLE_RADIUS + 5) * (PARTICLE_RADIUS + 5);
+      }
+    }
+
+    // ===== Simulation =====
+    class ParticleSimulation {
+      constructor(canvas) {
+        this.canvas = canvas;
+        this.ctx = canvas.getContext('2d');
+        this.hud = document.getElementById('hud');
+
+        this.numParticles = 20;
+        this.speedFactor = 10; // matches your Python code behavior
+        this.particles = [];
+        this.camera = new Camera();
+        this.paused = false;
+        this.showBounds = true;
+
+        this.lastTime = performance.now();
+        this.accumulator = 0;
+
+        this.resetParticles();
+        this.installEvents();
+        requestAnimationFrame(this.loop.bind(this));
+      }
+
+      resetParticles() {
+        this.particles = [];
+        this.camera.setTarget(null, (x,y)=>this.camera.worldToScreen(x,y));
+        for (let i = 0; i < this.numParticles; i++) {
+          const x = randRange(PARTICLE_RADIUS, BOUNDS_WIDTH - PARTICLE_RADIUS);
+          const y = randRange(PARTICLE_RADIUS, BOUNDS_HEIGHT - PARTICLE_RADIUS);
+          const speed = randRange(MIN_SPEED, MAX_SPEED) + this.speedFactor;
+          const angle = randRange(0, Math.PI * 2);
+          const vx = speed * Math.cos(angle);
+          const vy = speed * Math.sin(angle);
+          const color = COLORS[i % COLORS.length];
+          this.particles.push(new Particle(x, y, vx, vy, color));
+        }
+      }
+
+      installEvents() {
+        window.addEventListener('keydown', (e) => {
+          if (e.key === ' ') { // Space
+            this.paused = !this.paused;
+          } else if (e.key === 'r' || e.key === 'R') {
+            this.camera.setTarget(null, (x,y)=>this.camera.worldToScreen(x,y));
+            this.particles.forEach(p => p.selected = false);
+          } else if (e.key === 'b' || e.key === 'B') {
+            this.showBounds = !this.showBounds;
+          } else if (e.key === 'ArrowRight') {
+            this.numParticles += 1;
+            this.resetParticles();
+          } else if (e.key === 'ArrowLeft') {
+            if (this.numParticles > 1) {
+              this.numParticles -= 1;
+              this.resetParticles();
+            }
+          } else if (e.key === 'ArrowUp') {
+            this.speedFactor += 10;
+            this.resetParticles();
+          } else if (e.key === 'ArrowDown') {
+            this.speedFactor -= 10;
+            this.resetParticles();
+          }
+        });
+
+        this.canvas.addEventListener('mousedown', (e) => {
+          if (e.button !== 0) return; // left click only
+          const rect = this.canvas.getBoundingClientRect();
+          const mouseX = e.clientX - rect.left;
+          const mouseY = e.clientY - rect.top;
+          let clicked = null;
+          for (const p of this.particles) {
+            if (p.isClicked(mouseX, mouseY, this.camera)) { clicked = p; break; }
+          }
+          this.particles.forEach(p => p.selected = false);
+          if (clicked) {
+            clicked.selected = true;
+            this.camera.setTarget(clicked, (x,y)=>this.camera.worldToScreen(x,y));
+          } else {
+            this.camera.setTarget(null, (x,y)=>this.camera.worldToScreen(x,y));
+          }
+        });
+      }
+
+      loop(now) {
+        const dt = Math.min(0.05, (now - this.lastTime) / 1000); // clamp dt for stability
+        this.lastTime = now;
+        if (!this.paused) {
+          this.update(dt);
+        }
+        this.draw();
+        requestAnimationFrame(this.loop.bind(this));
+      }
+
+      update(dt) {
+        // Move
+        for (const p of this.particles) p.update(dt);
+        // Collisions (elastic, equal mass)
+        for (let i = 0; i < this.particles.length; i++) {
+          for (let j = i + 1; j < this.particles.length; j++) {
+            const p1 = this.particles[i];
+            const p2 = this.particles[j];
+            const dx = p2.x - p1.x;
+            const dy = p2.y - p1.y;
+            const dist = Math.hypot(dx, dy);
+            const minDist = 2 * PARTICLE_RADIUS;
+            if (dist < minDist && dist > 0) {
+              const nx = dx / dist;
+              const ny = dy / dist;
+              const tx = -ny;
+              const ty = nx;
+              const v1n = p1.vx * nx + p1.vy * ny;
+              const v1t = p1.vx * tx + p1.vy * ty;
+              const v2n = p2.vx * nx + p2.vy * ny;
+              const v2t = p2.vx * tx + p2.vy * ty;
+              // swap normal components
+              const newV1n = v2n;
+              const newV2n = v1n;
+              p1.vx = newV1n * nx + v1t * tx;
+              p1.vy = newV1n * ny + v1t * ty;
+              p2.vx = newV2n * nx + v2t * tx;
+              p2.vy = newV2n * ny + v2t * ty;
+              // separate overlap
+              const overlap = minDist - dist;
+              p1.x -= (overlap / 2) * nx;
+              p1.y -= (overlap / 2) * ny;
+              p2.x += (overlap / 2) * nx;
+              p2.y += (overlap / 2) * ny;
+            }
+          }
+        }
+      }
+
+      draw() {
+        const ctx = this.ctx;
+        ctx.clearRect(0, 0, SCREEN_WIDTH, SCREEN_HEIGHT);
+        ctx.fillStyle = '#000';
+        ctx.fillRect(0, 0, SCREEN_WIDTH, SCREEN_HEIGHT);
+
+        // Bounds
+        if (this.showBounds) {
+          const corners = this.camera.getBoundsScreenCoords();
+          ctx.strokeStyle = '#fff';
+          ctx.lineWidth = 4;
+          ctx.beginPath();
+          ctx.moveTo(corners[0].x, corners[0].y);
+          for (let i = 1; i < corners.length; i++) ctx.lineTo(corners[i].x, corners[i].y);
+          ctx.closePath();
+          ctx.stroke();
+          // corner dots
+          ctx.fillStyle = '#fff';
+          for (const c of corners) {
+            if (c.x >= 0 && c.x <= SCREEN_WIDTH && c.y >= 0 && c.y <= SCREEN_HEIGHT) {
+              ctx.beginPath();
+              ctx.arc(c.x, c.y, 3, 0, Math.PI * 2);
+              ctx.fill();
+            }
+          }
+        }
+
+        // Particles
+        for (const p of this.particles) p.draw(ctx, this.camera);
+
+        // HUD text (top-left instructions)
+        const instructions = [
+          'Click a particle to follow it (camera reference frame)',
+          'Press R to return to Lab frame, Press SPACE to pause/unpause',
+          'Press UP/DOWN to change particle speed, LEFT/RIGHT to change count',
+          'Press B to toggle bounding box',
+        ];
+        ctx.fillStyle = '#fff';
+        ctx.font = '16px system-ui, sans-serif';
+        let y = 20;
+        for (const line of instructions) {
+          ctx.fillText(line, 10, y);
+          y += 22;
+        }
+
+        // Camera status + selected particle info (bottom-left)
+        ctx.font = '20px system-ui, sans-serif';
+        const statusY = SCREEN_HEIGHT - 80;
+        if (this.camera.target) {
+          ctx.fillStyle = rgb(100,255,100);
+          ctx.fillText('Camera: Following Selected Particle', 10, statusY);
+          const p = this.camera.target;
+          const speedMS = Math.hypot(p.vx, p.vy) * PIXEL_TO_METER;
+          const ke = 0.5 * MASS * speedMS * speedMS;
+          ctx.fillText(
+            `Velocity: (${(p.vx*PIXEL_TO_METER).toFixed(3)}, ${(p.vy*PIXEL_TO_METER).toFixed(3)}) m/s | ` +
+            `Speed = ${speedMS.toFixed(3)} m/s | KE = ${ke.toFixed(6)} J`,
+            10,
+            statusY + 25
+          );
+        } else {
+          ctx.fillStyle = rgb(255,255,100);
+          ctx.fillText('Camera: Lab Frame', 10, statusY);
+        }
+
+        // Histogram (bottom-right)
+        this.drawHistogram(ctx);
+      }
+
+      drawHistogram(ctx) {
+        const histWidth = 200;
+        const histHeight = 120;
+        const histX = SCREEN_WIDTH - histWidth - 20;
+        const histY = SCREEN_HEIGHT - histHeight - 20;
+
+        // Background box
+        ctx.fillStyle = 'rgb(30,30,30)';
+        ctx.fillRect(histX, histY, histWidth, histHeight);
+        ctx.strokeStyle = '#fff';
+        ctx.lineWidth = 2;
+        ctx.strokeRect(histX, histY, histWidth, histHeight);
+
+        // Compute speeds and bins
+        const speeds = this.particles.map(p => Math.hypot(p.vx, p.vy) * PIXEL_TO_METER);
+        const numBins = 8;
+        const maxSpeed = speeds.length ? Math.max(...speeds) : 1.0;
+        const counts = new Array(numBins).fill(0);
+        for (const v of speeds) {
+          let idx = Math.floor(v / maxSpeed * numBins);
+          if (idx >= numBins) idx = numBins - 1;
+          counts[idx]++;
+        }
+
+        // Bars
+        const barW = histWidth / numBins;
+        const maxCount = counts.length ? Math.max(...counts) : 1;
+        ctx.fillStyle = rgb(100,255,255);
+        for (let i = 0; i < numBins; i++) {
+          const h = maxCount > 0 ? (counts[i] / maxCount) * (histHeight - 20) : 0;
+          const x = histX + i * barW;
+          const y = histY + histHeight - h - 5;
+          ctx.fillRect(x, y, barW - 2, h);
+        }
+
+        // Labels
+        ctx.fillStyle = '#fff';
+        ctx.font = '12px system-ui, sans-serif';
+        for (let i = 0; i <= numBins; i++) {
+          const label = ((i / numBins) * maxSpeed).toFixed(2);
+          const x = histX + i * barW - 10;
+          const y = histY + histHeight + 12;
+          ctx.fillText(label, x, y);
+        }
+      }
+    }
+
+    // ===== Helpers =====
+    function randRange(a, b) { return a + Math.random() * (b - a); }
+
+    // ===== Boot =====
+    const canvas = document.getElementById('canvas');
+    const sim = new ParticleSimulation(canvas);
+  </script>
+</body>
+</html>
